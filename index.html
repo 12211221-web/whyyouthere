@@ -44,10 +44,26 @@
     from { opacity: 0; transform: translateY(5px); }
     to { opacity: 1; transform: translateY(0); }
   }
+
+  /* Mobile-only invisible input zones; the stick appears only while moving. */
+  #touch-controls{position:fixed;inset:0;z-index:9;pointer-events:none;touch-action:none;display:none;}
+  #move-zone,#look-zone{position:absolute;top:0;bottom:0;touch-action:none;pointer-events:auto;background:transparent;}
+  #move-zone{left:0;width:44%;top:34%;z-index:2;}
+  #look-zone{inset:0;z-index:1;}
+  #move-stick{z-index:3;position:fixed;left:0;top:0;width:112px;height:112px;transform:translate(-50%,-50%);opacity:0;pointer-events:none;transition:opacity .28s ease;}
+  #move-stick.visible{opacity:.58;}
+  #move-stick .stick-base{position:absolute;inset:0;border:1px solid rgba(235,235,235,.34);border-radius:50%;background:rgba(220,220,220,.055);box-shadow:0 0 22px rgba(255,255,255,.045) inset;}
+  #move-stick .stick-knob{position:absolute;left:50%;top:50%;width:39px;height:39px;transform:translate(-50%,-50%);border:1px solid rgba(255,255,255,.42);border-radius:50%;background:rgba(225,225,225,.22);box-shadow:0 0 14px rgba(255,255,255,.10);}
+  #touch-controls.inactive{display:none;}
+  @media (hover:none) and (pointer:coarse){
+    #touch-controls{display:block;}
+    body{cursor:default;}
+  }
 </style>
 </head>
 <body>
 <canvas id="scene" tabindex="0" aria-label=""></canvas>
+<div id="touch-controls" aria-hidden="true"><div id="move-zone"></div><div id="look-zone"></div><div id="move-stick"><div class="stick-base"><div class="stick-knob"></div></div></div></div>
 
 <div id="next-level-overlay" aria-hidden="true">
   <a id="next-level-link" href="https://12211221-web.github.io/whyyouthere/level2/" aria-label="Continue to the next level">
@@ -229,6 +245,17 @@
   let camera = {x:0, y:1.62, z:0};
   let bobPhase = 0;
   const keys = Object.create(null);
+  let touchMoveForward = 0, touchMoveSide = 0;
+  let joystickPointerId = null, lookPointerId = null;
+  let joystickOriginX = 0, joystickOriginY = 0;
+  let lookLastX = 0, lookLastY = 0;
+  const touchControls = document.getElementById('touch-controls');
+  const moveZone = document.getElementById('move-zone');
+  const lookZone = document.getElementById('look-zone');
+  const moveStick = document.getElementById('move-stick');
+  const stickKnob = moveStick.querySelector('.stick-knob');
+  const touchCapable = ('ontouchstart' in window) || (navigator.maxTouchPoints > 0);
+  if (!touchCapable) touchControls.style.display = 'none';
   let creature = null;
   let audio = null;
   let freezeStart = 0;
@@ -387,6 +414,99 @@
     }
   });
 
+
+  function startFromTouch() {
+    if (ended || frozen) return;
+    if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+      try {
+        const request = document.documentElement.requestFullscreen({navigationUI:'hide'});
+        if (request && typeof request.catch === 'function') request.catch(() => {});
+      } catch (_) {}
+    }
+    begin();
+  }
+
+  function updateJoystick(event) {
+    const radius = 48;
+    let dx = event.clientX - joystickOriginX;
+    let dy = event.clientY - joystickOriginY;
+    const distance = Math.hypot(dx, dy);
+    if (distance > radius) {
+      const scale = radius / distance;
+      dx *= scale;
+      dy *= scale;
+    }
+    touchMoveSide = dx / radius;
+    touchMoveForward = -dy / radius;
+    moveStick.style.left = joystickOriginX + 'px';
+    moveStick.style.top = joystickOriginY + 'px';
+    stickKnob.style.left = (50 + (dx / 112) * 100) + '%';
+    stickKnob.style.top = (50 + (dy / 112) * 100) + '%';
+    const active = Math.hypot(touchMoveForward, touchMoveSide) > 0.14;
+    moveStick.classList.toggle('visible', active);
+  }
+
+  function resetJoystick() {
+    joystickPointerId = null;
+    touchMoveForward = 0;
+    touchMoveSide = 0;
+    moveStick.classList.remove('visible');
+    stickKnob.style.left = '50%';
+    stickKnob.style.top = '50%';
+  }
+
+  moveZone.addEventListener('pointerdown', event => {
+    if (event.pointerType !== 'touch' || frozen || ended || joystickPointerId !== null) return;
+    event.preventDefault();
+    startFromTouch();
+    joystickPointerId = event.pointerId;
+    joystickOriginX = event.clientX;
+    joystickOriginY = event.clientY;
+    moveZone.setPointerCapture(event.pointerId);
+    updateJoystick(event);
+  });
+  moveZone.addEventListener('pointermove', event => {
+    if (event.pointerId !== joystickPointerId || frozen || ended) return;
+    event.preventDefault();
+    updateJoystick(event);
+  });
+  const releaseJoystick = event => {
+    if (event.pointerId !== joystickPointerId) return;
+    event.preventDefault();
+    resetJoystick();
+  };
+  moveZone.addEventListener('pointerup', releaseJoystick);
+  moveZone.addEventListener('pointercancel', releaseJoystick);
+  moveZone.addEventListener('lostpointercapture', resetJoystick);
+
+  lookZone.addEventListener('pointerdown', event => {
+    if (event.pointerType !== 'touch' || frozen || ended || lookPointerId !== null) return;
+    event.preventDefault();
+    startFromTouch();
+    lookPointerId = event.pointerId;
+    lookLastX = event.clientX;
+    lookLastY = event.clientY;
+    lookZone.setPointerCapture(event.pointerId);
+  });
+  lookZone.addEventListener('pointermove', event => {
+    if (event.pointerId !== lookPointerId || frozen || ended) return;
+    event.preventDefault();
+    const deltaX = event.clientX - lookLastX;
+    const deltaY = event.clientY - lookLastY;
+    lookLastX = event.clientX;
+    lookLastY = event.clientY;
+    yaw += deltaX * 0.0042;
+    pitch -= deltaY * 0.0042;
+    pitch = Math.max(-0.75, Math.min(0.42, pitch));
+  });
+  const releaseLook = event => {
+    if (event.pointerId !== lookPointerId) return;
+    lookPointerId = null;
+  };
+  lookZone.addEventListener('pointerup', releaseLook);
+  lookZone.addEventListener('pointercancel', releaseLook);
+  lookZone.addEventListener('lostpointercapture', releaseLook);
+
   document.addEventListener('fullscreenchange', resize);
 
   document.addEventListener('pointerlockchange', () => {
@@ -514,6 +634,9 @@
   function freezeAndRing(elapsed, bob, creatureProgress) {
     if (frozen || ended) return;
     frozen = true;
+    touchControls.classList.add('inactive');
+    resetJoystick();
+    lookPointerId = null;
     freezeStart = performance.now();
     freezeElapsed = elapsed;
     frozenBob = bob;
@@ -584,6 +707,8 @@
     if (keys['KeyS'] || keys['ArrowDown']) moveForward -= 1;
     if (keys['KeyA'] || keys['ArrowLeft']) moveSide -= 1;
     if (keys['KeyD'] || keys['ArrowRight']) moveSide += 1;
+    moveForward += touchMoveForward;
+    moveSide += touchMoveSide;
 
     const inputLength = Math.hypot(moveForward, moveSide);
     if (inputLength > 1) {
