@@ -10,10 +10,50 @@
   html, body { width:100%; height:100%; margin:0; overflow:hidden; background:#000; }
   body { cursor:none; }
   canvas { display:block; width:100%; height:100%; outline:none; }
+
+  #next-level-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 10;
+    display: none;
+    align-items: center;
+    justify-content: center;
+    padding: 28px;
+    background: transparent;
+    pointer-events: none;
+  }
+  #next-level-overlay.visible {
+    display: flex;
+    pointer-events: auto;
+    animation: linkAppear 160ms ease-out both;
+  }
+  #next-level-link {
+    max-width: 94vw;
+    color: rgba(238, 238, 238, 0.94);
+    font: 500 clamp(17px, 2.6vw, 30px)/1.4 monospace;
+    letter-spacing: 0.055em;
+    text-align: center;
+    text-decoration: none;
+    overflow-wrap: anywhere;
+    text-shadow: 0 0 9px rgba(255,255,255,.34), 0 0 24px rgba(185,20,20,.20);
+    cursor: pointer;
+    user-select: text;
+  }
+  #next-level-link:hover { color: #fff; }
+  @keyframes linkAppear {
+    from { opacity: 0; transform: translateY(5px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
 </style>
 </head>
 <body>
 <canvas id="scene" tabindex="0" aria-label=""></canvas>
+
+<div id="next-level-overlay" aria-hidden="true">
+  <a id="next-level-link" href="https://12211221-web.github.io/whyyouthere/level2/" aria-label="Continue to the next level">
+    https://12211221-web.github.io/whyyouthere/level2/
+  </a>
+</div>
 <script>
 (() => {
   'use strict';
@@ -203,7 +243,12 @@
   const CREATURE_SPEED = 3.5;
   const CREATURE_STOP_DISTANCE = 1.15;
   const FREEZE_VIEW_DISTANCE = 1.85;
-  const FREEZE_HOLD_MS = 650;
+  const FREEZE_HOLD_MS = 2000;
+  const NEXT_LEVEL_URL = 'https://12211221-web.github.io/whyyouthere/level2/';
+  const nextLevelOverlay = document.getElementById('next-level-overlay');
+  const nextLevelLink = document.getElementById('next-level-link');
+  nextLevelLink.href = NEXT_LEVEL_URL;
+  nextLevelLink.textContent = NEXT_LEVEL_URL;
   const MOUSE_SENSITIVITY = 0.0022;
 
   function startAudio() {
@@ -474,6 +519,14 @@
     frozenBob = bob;
     frozenCreatureProgress = creatureProgress;
 
+    // Briefly reveal the next-level address during the frozen final scare.
+    // Pointer lock is released so the address can be clicked immediately.
+    nextLevelOverlay.classList.add('visible');
+    nextLevelOverlay.setAttribute('aria-hidden', 'false');
+    if (document.pointerLockElement) {
+      try { document.exitPointerLock(); } catch (_) {}
+    }
+
     // Stop the low rumble and static immediately; leave only the sharp tone.
     if (audio) {
       try {
@@ -498,6 +551,8 @@
     if (ended) return;
     ended = true;
     frozen = true;
+    nextLevelOverlay.classList.remove('visible');
+    nextLevelOverlay.setAttribute('aria-hidden', 'true');
     stopAudioAbruptly();
     gl.clearColor(0,0,0,1);
     gl.clear(gl.COLOR_BUFFER_BIT);
