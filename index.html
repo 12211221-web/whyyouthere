@@ -7,9 +7,9 @@
 <title></title>
 <style>
   * { box-sizing: border-box; }
-  html, body { width:100%; height:100%; margin:0; overflow:hidden; background:#000; }
+  html, body { width:100%; height:100%; margin:0; overflow:hidden; background:#000; touch-action:none; overscroll-behavior:none; -webkit-user-select:none; user-select:none; }
   body { cursor:none; }
-  canvas { display:block; width:100%; height:100%; outline:none; }
+  canvas { position:fixed; inset:0; display:block; width:100%; height:100%; outline:none; touch-action:none; }
 
   #next-level-overlay {
     position: fixed;
@@ -48,8 +48,9 @@
   /* Mobile-only invisible input zones; the stick appears only while moving. */
   #touch-controls{position:fixed;inset:0;z-index:9;pointer-events:none;touch-action:none;display:none;}
   #move-zone,#look-zone{position:absolute;top:0;bottom:0;touch-action:none;pointer-events:auto;background:transparent;}
-  #move-zone{left:0;width:44%;top:34%;z-index:2;}
-  #look-zone{inset:0;z-index:1;}
+  /* Keep the two touch controls in separate halves: movement can never tilt the camera. */
+  #move-zone{left:0;width:50%;z-index:2;}
+  #look-zone{left:50%;right:0;z-index:1;}
   #move-stick{z-index:3;position:fixed;left:0;top:0;width:112px;height:112px;transform:translate(-50%,-50%);opacity:0;pointer-events:none;transition:opacity .28s ease;}
   #move-stick.visible{opacity:.58;}
   #move-stick .stick-base{position:absolute;inset:0;border:1px solid rgba(235,235,235,.34);border-radius:50%;background:rgba(220,220,220,.055);box-shadow:0 0 22px rgba(255,255,255,.045) inset;}
@@ -226,13 +227,21 @@
   let width = 0, height = 0;
   function resize() {
     const dpr = Math.min(window.devicePixelRatio || 1, 1.2);
-    width = Math.max(1, Math.floor(innerWidth * dpr));
-    height = Math.max(1, Math.floor(innerHeight * dpr));
+    const viewport = window.visualViewport;
+    const cssWidth = viewport ? viewport.width : innerWidth;
+    const cssHeight = viewport ? viewport.height : innerHeight;
+    width = Math.max(1, Math.floor(cssWidth * dpr));
+    height = Math.max(1, Math.floor(cssHeight * dpr));
     canvas.width = width;
     canvas.height = height;
     gl.viewport(0, 0, width, height);
   }
   window.addEventListener('resize', resize, {passive:true});
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', resize, {passive:true});
+    window.visualViewport.addEventListener('scroll', resize, {passive:true});
+  }
+  window.addEventListener('orientationchange', () => setTimeout(resize, 120), {passive:true});
   resize();
 
   let started = false;
@@ -303,6 +312,22 @@
         osc.start();
       });
 
+      // Add gentle midrange harmonics so the ambience is audible on small phone speakers.
+      // The original 37–73 Hz rumble remains underneath for headphones/subwoofers.
+      const midMix = ctx.createGain();
+      midMix.gain.value = 0.0;
+      midMix.connect(master);
+      [118, 164, 247].forEach((frequency, index) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = index === 0 ? 'sine' : 'triangle';
+        osc.frequency.value = frequency;
+        gain.gain.value = [0.18, 0.095, 0.045][index];
+        osc.connect(gain);
+        gain.connect(midMix);
+        osc.start();
+      });
+
       const noiseBuffer = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
       const data = noiseBuffer.getChannelData(0);
       for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * 0.55;
@@ -349,11 +374,17 @@
       alarmGain.connect(master);
       alarmOsc.start();
 
-      audio = {ctx, lowMix, noiseGain, buzzGain, alarmGain};
+      audio = {ctx, lowMix, noiseGain, buzzGain, midMix, alarmGain};
+      // Called directly from the first touch/click before requesting fullscreen.
       ctx.resume().catch(() => {});
     } catch (_) {
       audio = null;
     }
+  }
+
+  function resumeAudioFromGesture() {
+    if (!audio || !audio.ctx) { startAudio(); return; }
+    if (audio.ctx.state !== 'running') audio.ctx.resume().catch(() => {});
   }
 
   function updateAudio(elapsed) {
@@ -366,6 +397,9 @@
     audio.noiseGain.gain.setTargetAtTime(0.001 + eased * 0.028, t, 0.18);
     const buzz = Math.max(0, Math.min(1, (elapsed - 15.0) / 9.5));
     audio.buzzGain.gain.setTargetAtTime(buzz * 0.015, t, 0.2);
+    // A little more midrange makes the low ambience audible through phone speakers.
+    const phoneBoost = touchCapable ? 1.0 : 0.55;
+    audio.midMix.gain.setTargetAtTime((0.018 + eased * 0.105) * phoneBoost, t, 0.16);
   }
 
   function stopAudioAbruptly() {
@@ -375,9 +409,11 @@
       audio.lowMix.gain.cancelScheduledValues(t);
       audio.noiseGain.gain.cancelScheduledValues(t);
       audio.buzzGain.gain.cancelScheduledValues(t);
+      audio.midMix.gain.cancelScheduledValues(t);
       audio.lowMix.gain.setValueAtTime(0, t);
       audio.noiseGain.gain.setValueAtTime(0, t);
       audio.buzzGain.gain.setValueAtTime(0, t);
+      audio.midMix.gain.setValueAtTime(0, t);
       audio.alarmGain.gain.cancelScheduledValues(t);
       audio.alarmGain.gain.setValueAtTime(0, t);
       audio.ctx.suspend().catch(() => {});
@@ -396,8 +432,11 @@
   canvas.addEventListener('click', () => {
     if (ended) return;
 
-    // Browsers require a real user gesture for fullscreen. This first click
-    // starts the scene, requests fullscreen, and captures the mouse together.
+    // Start/resume audio first while the click still has transient user activation.
+    begin();
+    resumeAudioFromGesture();
+
+    // Fullscreen is requested only after audio has been unlocked.
     if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
       try {
         const request = document.documentElement.requestFullscreen({navigationUI:'hide'});
@@ -405,7 +444,6 @@
       } catch (_) {}
     }
 
-    begin();
     if (canvas.requestPointerLock) {
       try {
         const request = canvas.requestPointerLock();
@@ -417,13 +455,15 @@
 
   function startFromTouch() {
     if (ended || frozen) return;
+    // Unlock/resume WebAudio inside the actual touch gesture, before fullscreen.
+    begin();
+    resumeAudioFromGesture();
     if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
       try {
         const request = document.documentElement.requestFullscreen({navigationUI:'hide'});
         if (request && typeof request.catch === 'function') request.catch(() => {});
       } catch (_) {}
     }
-    begin();
   }
 
   function updateJoystick(event) {
@@ -459,6 +499,7 @@
     if (event.pointerType !== 'touch' || frozen || ended || joystickPointerId !== null) return;
     event.preventDefault();
     startFromTouch();
+    resumeAudioFromGesture();
     joystickPointerId = event.pointerId;
     joystickOriginX = event.clientX;
     joystickOriginY = event.clientY;
@@ -483,6 +524,7 @@
     if (event.pointerType !== 'touch' || frozen || ended || lookPointerId !== null) return;
     event.preventDefault();
     startFromTouch();
+    resumeAudioFromGesture();
     lookPointerId = event.pointerId;
     lookLastX = event.clientX;
     lookLastY = event.clientY;
@@ -495,9 +537,9 @@
     const deltaY = event.clientY - lookLastY;
     lookLastX = event.clientX;
     lookLastY = event.clientY;
-    yaw += deltaX * 0.0042;
-    pitch -= deltaY * 0.0042;
-    pitch = Math.max(-0.75, Math.min(0.42, pitch));
+    yaw += deltaX * 0.0032;
+    pitch -= deltaY * 0.0019;
+    pitch = Math.max(-0.55, Math.min(0.34, pitch));
   });
   const releaseLook = event => {
     if (event.pointerId !== lookPointerId) return;
@@ -657,9 +699,11 @@
         audio.lowMix.gain.cancelScheduledValues(t);
         audio.noiseGain.gain.cancelScheduledValues(t);
         audio.buzzGain.gain.cancelScheduledValues(t);
+        audio.midMix.gain.cancelScheduledValues(t);
         audio.lowMix.gain.setValueAtTime(0, t);
         audio.noiseGain.gain.setValueAtTime(0, t);
         audio.buzzGain.gain.setValueAtTime(0, t);
+        audio.midMix.gain.setValueAtTime(0, t);
         audio.alarmGain.gain.cancelScheduledValues(t);
         audio.alarmGain.gain.setValueAtTime(0.042, t);
       } catch (_) {}
