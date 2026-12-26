@@ -1,0 +1,568 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#000000">
+<title></title>
+<style>
+  * { box-sizing: border-box; }
+  html, body { width:100%; height:100%; margin:0; overflow:hidden; background:#000; }
+  body { cursor:none; }
+  canvas { display:block; width:100%; height:100%; outline:none; }
+</style>
+</head>
+<body>
+<canvas id="scene" tabindex="0" aria-label=""></canvas>
+<script>
+(() => {
+  'use strict';
+
+  const canvas = document.getElementById('scene');
+  const gl = canvas.getContext('webgl', {
+    alpha:false, antialias:false, depth:false, stencil:false,
+    powerPreference:'low-power', preserveDrawingBuffer:false
+  });
+
+  if (!gl) return;
+
+  const vertexSource = `
+    attribute vec2 a_position;
+    varying vec2 v_uv;
+    void main() {
+      v_uv = a_position * 0.5 + 0.5;
+      gl_Position = vec4(a_position, 0.0, 1.0);
+    }
+  `;
+
+  const fragmentSource = `
+    precision highp float;
+    varying vec2 v_uv;
+    uniform vec2 u_resolution;
+    uniform float u_time;
+    uniform vec3 u_camera;
+    uniform float u_yaw;
+    uniform float u_pitch;
+    uniform float u_bob;
+    uniform float u_fogDensity;
+    uniform float u_creatureProgress;
+    uniform float u_contrast;
+    uniform vec3 u_creaturePosition;
+    uniform vec3 u_creatureForward;
+    uniform vec3 u_creatureRight;
+
+    float hash(vec2 p) {
+      return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453123);
+    }
+
+    float boxHit(vec3 ro, vec3 rd, vec3 halfSize) {
+      vec3 invD = 1.0 / rd;
+      vec3 t0 = (-halfSize - ro) * invD;
+      vec3 t1 = ( halfSize - ro) * invD;
+      vec3 tsm = min(t0, t1);
+      vec3 tsl = max(t0, t1);
+      float tNear = max(max(tsm.x, tsm.y), tsm.z);
+      float tFar  = min(min(tsl.x, tsl.y), tsl.z);
+      if (tFar < max(tNear, 0.0)) return -1.0;
+      return tNear > 0.0 ? tNear : tFar;
+    }
+
+    void main() {
+      vec2 screen = (gl_FragCoord.xy - 0.5 * u_resolution) / u_resolution.y;
+      float cp = cos(u_pitch);
+      vec3 forward = normalize(vec3(sin(u_yaw) * cp, sin(u_pitch), -cos(u_yaw) * cp));
+      vec3 right = normalize(vec3(cos(u_yaw), 0.0, sin(u_yaw)));
+      vec3 up = normalize(cross(right, forward));
+      vec3 ray = normalize(forward + right * screen.x * 1.12 + up * screen.y * 1.12);
+      vec3 color = vec3(0.012, 0.014, 0.017);
+
+      // Infinite flat floor, seen only through dense volumetric-style distance fog.
+      if (ray.y < -0.012) {
+        float tFloor = -u_camera.y / ray.y;
+        if (tFloor > 0.0) {
+          vec3 p = u_camera + ray * tFloor;
+          float grain = hash(floor(p.xz * 13.0 + u_time * 0.03));
+          float softGrain = hash(floor(p.xz * 3.0));
+          float floorShade = 0.43 + (grain - 0.5) * 0.035 + (softGrain - 0.5) * 0.025;
+          float faintWash = 0.035 * exp(-tFloor * 0.55);
+          vec3 floorColor = vec3(floorShade * 0.82, floorShade * 0.85, floorShade * 0.88);
+          float transmittance = exp(-u_fogDensity * tFloor);
+          vec3 fogColor = vec3(0.008, 0.010, 0.013);
+          color = floorColor * transmittance + fogColor * (1.0 - transmittance);
+          color += vec3(faintWash * transmittance);
+          color *= 0.94 + 0.06 * sin(u_time * 0.7 + p.x * 0.08 + p.z * 0.06);
+        }
+      }
+
+      // Increase contrast on the frozen world during the final ring.
+      // The creature is rendered afterwards, so its black silhouette is unaffected.
+      color = clamp((color - vec3(0.5)) * u_contrast + vec3(0.5), 0.0, 1.0);
+
+      // A featureless, oversized dark mass appears only in the final half-second.
+      if (u_creatureProgress > 0.001) {
+        vec3 localOrigin = vec3(
+          dot(u_camera - u_creaturePosition, u_creatureRight),
+          u_camera.y - u_creaturePosition.y,
+          dot(u_camera - u_creaturePosition, u_creatureForward)
+        );
+        vec3 localRay = vec3(
+          dot(ray, u_creatureRight),
+          ray.y,
+          dot(ray, u_creatureForward)
+        );
+        // Tall, featureless shape. It is seen through the same dense fog as the world,
+        // so it is almost indistinguishable until it gets dangerously close.
+        float halfWidth = 0.64;
+        float halfHeight = 2.65;
+        float distanceToShape = boxHit(localOrigin, localRay, vec3(halfWidth, halfHeight, 0.20));
+        if (distanceToShape > 0.0) {
+          float transmittance = exp(-u_fogDensity * distanceToShape);
+          vec3 fogColor = vec3(0.008, 0.010, 0.013);
+          vec3 silhouette = vec3(0.00010, 0.00012, 0.00015);
+          color = silhouette * transmittance + fogColor * (1.0 - transmittance);
+        }
+      }
+
+      // Fine analog grain, intentionally very subtle.
+      float noise = hash(gl_FragCoord.xy + floor(u_time * 24.0)) - 0.5;
+      color += noise * 0.008;
+      color = max(color, vec3(0.0));
+      gl_FragColor = vec4(color, 1.0);
+    }
+  `;
+
+  function compile(type, source) {
+    const shader = gl.createShader(type);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) {
+      gl.deleteShader(shader);
+      return null;
+    }
+    return shader;
+  }
+
+  const vs = compile(gl.VERTEX_SHADER, vertexSource);
+  const fs = compile(gl.FRAGMENT_SHADER, fragmentSource);
+  if (!vs || !fs) return;
+
+  const program = gl.createProgram();
+  gl.attachShader(program, vs);
+  gl.attachShader(program, fs);
+  gl.linkProgram(program);
+  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return;
+  gl.useProgram(program);
+
+  const vertices = gl.createBuffer();
+  gl.bindBuffer(gl.ARRAY_BUFFER, vertices);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 3,-1, -1,3]), gl.STATIC_DRAW);
+  const posLoc = gl.getAttribLocation(program, 'a_position');
+  gl.enableVertexAttribArray(posLoc);
+  gl.vertexAttribPointer(posLoc, 2, gl.FLOAT, false, 0, 0);
+
+  const uniforms = {};
+  [
+    'u_resolution','u_time','u_camera','u_yaw','u_pitch','u_bob',
+    'u_fogDensity','u_creatureProgress','u_contrast','u_creaturePosition',
+    'u_creatureForward','u_creatureRight'
+  ].forEach(name => uniforms[name] = gl.getUniformLocation(program, name));
+
+  let width = 0, height = 0;
+  function resize() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 1.2);
+    width = Math.max(1, Math.floor(innerWidth * dpr));
+    height = Math.max(1, Math.floor(innerHeight * dpr));
+    canvas.width = width;
+    canvas.height = height;
+    gl.viewport(0, 0, width, height);
+  }
+  window.addEventListener('resize', resize, {passive:true});
+  resize();
+
+  let started = false;
+  let frozen = false;
+  let ended = false;
+  let startTime = 0;
+  let lastFrame = 0;
+  let yaw = 0;
+  let pitch = -0.105;
+  let camera = {x:0, y:1.62, z:0};
+  let bobPhase = 0;
+  const keys = Object.create(null);
+  let creature = null;
+  let audio = null;
+  let freezeStart = 0;
+  let freezeElapsed = 0;
+  let frozenBob = 0;
+  let frozenCreatureProgress = 0;
+
+  const TOTAL_TIME = 30.0;
+  const CREATURE_TIME = 22.7;
+  const FOG_DENSITY = 0.78;
+  const MOVE_SPEED = 1.25;
+  const CREATURE_SPEED = 3.5;
+  const CREATURE_STOP_DISTANCE = 1.15;
+  const FREEZE_VIEW_DISTANCE = 1.85;
+  const FREEZE_HOLD_MS = 650;
+  const MOUSE_SENSITIVITY = 0.0022;
+
+  function startAudio() {
+    const AudioContext = window.AudioContext || window.webkitAudioContext;
+    if (!AudioContext) return;
+    try {
+      const ctx = new AudioContext();
+      const master = ctx.createGain();
+      master.gain.value = 0.82;
+      master.connect(ctx.destination);
+
+      const lowMix = ctx.createGain();
+      lowMix.gain.value = 0.0;
+      lowMix.connect(master);
+
+      const frequencies = [37, 43.7, 58.4, 73.2];
+      frequencies.forEach((frequency, index) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = index === 0 ? 'sine' : 'triangle';
+        osc.frequency.value = frequency;
+        gain.gain.value = [0.22, 0.12, 0.065, 0.035][index];
+        osc.connect(gain);
+        gain.connect(lowMix);
+        osc.start();
+      });
+
+      const noiseBuffer = ctx.createBuffer(1, ctx.sampleRate * 2, ctx.sampleRate);
+      const data = noiseBuffer.getChannelData(0);
+      for (let i = 0; i < data.length; i++) data[i] = (Math.random() * 2 - 1) * 0.55;
+      const noise = ctx.createBufferSource();
+      noise.buffer = noiseBuffer;
+      noise.loop = true;
+      const lowpass = ctx.createBiquadFilter();
+      lowpass.type = 'lowpass';
+      lowpass.frequency.value = 145;
+      lowpass.Q.value = 0.8;
+      const noiseGain = ctx.createGain();
+      noiseGain.gain.value = 0.0;
+      noise.connect(lowpass);
+      lowpass.connect(noiseGain);
+      noiseGain.connect(master);
+      noise.start();
+
+      const buzzOsc = ctx.createOscillator();
+      buzzOsc.type = 'sawtooth';
+      buzzOsc.frequency.value = 52;
+      const buzzFilter = ctx.createBiquadFilter();
+      buzzFilter.type = 'lowpass';
+      buzzFilter.frequency.value = 115;
+      const buzzGain = ctx.createGain();
+      buzzGain.gain.value = 0.0;
+      buzzOsc.connect(buzzFilter);
+      buzzFilter.connect(buzzGain);
+      buzzGain.connect(master);
+      buzzOsc.start();
+
+      // A single harsh, steady square-wave tone for the brief freeze scare.
+      // It stays silent until the creature is actually seen.
+      const alarmOsc = ctx.createOscillator();
+      alarmOsc.type = 'square';
+      alarmOsc.frequency.value = 2050;
+      const alarmFilter = ctx.createBiquadFilter();
+      alarmFilter.type = 'highpass';
+      alarmFilter.frequency.value = 1050;
+      alarmFilter.Q.value = 0.7;
+      const alarmGain = ctx.createGain();
+      alarmGain.gain.value = 0.0;
+      alarmOsc.connect(alarmFilter);
+      alarmFilter.connect(alarmGain);
+      alarmGain.connect(master);
+      alarmOsc.start();
+
+      audio = {ctx, lowMix, noiseGain, buzzGain, alarmGain};
+      ctx.resume().catch(() => {});
+    } catch (_) {
+      audio = null;
+    }
+  }
+
+  function updateAudio(elapsed) {
+    if (!audio) return;
+    const t = audio.ctx.currentTime;
+    const ramp = Math.max(0, Math.min(1, (elapsed - 10.0) / 14.5));
+    const eased = ramp * ramp * (3 - 2 * ramp);
+    // The low rumble grows out of near-silence; the broken-speaker buzz enters later.
+    audio.lowMix.gain.setTargetAtTime(0.018 + eased * 0.30, t, 0.12);
+    audio.noiseGain.gain.setTargetAtTime(0.001 + eased * 0.028, t, 0.18);
+    const buzz = Math.max(0, Math.min(1, (elapsed - 15.0) / 9.5));
+    audio.buzzGain.gain.setTargetAtTime(buzz * 0.015, t, 0.2);
+  }
+
+  function stopAudioAbruptly() {
+    if (!audio) return;
+    try {
+      const t = audio.ctx.currentTime;
+      audio.lowMix.gain.cancelScheduledValues(t);
+      audio.noiseGain.gain.cancelScheduledValues(t);
+      audio.buzzGain.gain.cancelScheduledValues(t);
+      audio.lowMix.gain.setValueAtTime(0, t);
+      audio.noiseGain.gain.setValueAtTime(0, t);
+      audio.buzzGain.gain.setValueAtTime(0, t);
+      audio.alarmGain.gain.cancelScheduledValues(t);
+      audio.alarmGain.gain.setValueAtTime(0, t);
+      audio.ctx.suspend().catch(() => {});
+    } catch (_) {}
+  }
+
+  function begin() {
+    if (started || ended) return;
+    started = true;
+    startTime = performance.now();
+    lastFrame = startTime;
+    startAudio();
+    requestAnimationFrame(frame);
+  }
+
+  canvas.addEventListener('click', () => {
+    if (ended) return;
+
+    // Browsers require a real user gesture for fullscreen. This first click
+    // starts the scene, requests fullscreen, and captures the mouse together.
+    if (!document.fullscreenElement && document.documentElement.requestFullscreen) {
+      try {
+        const request = document.documentElement.requestFullscreen({navigationUI:'hide'});
+        if (request && typeof request.catch === 'function') request.catch(() => {});
+      } catch (_) {}
+    }
+
+    begin();
+    if (canvas.requestPointerLock) {
+      try {
+        const request = canvas.requestPointerLock();
+        if (request && typeof request.catch === 'function') request.catch(() => {});
+      } catch (_) {}
+    }
+  });
+
+  document.addEventListener('fullscreenchange', resize);
+
+  document.addEventListener('pointerlockchange', () => {
+    // No on-screen interface is shown; pointer lock simply enables looking around.
+  });
+
+  document.addEventListener('mousemove', event => {
+    if (!started || frozen || ended || document.pointerLockElement !== canvas) return;
+    yaw += event.movementX * MOUSE_SENSITIVITY;
+    pitch -= event.movementY * MOUSE_SENSITIVITY;
+    pitch = Math.max(-0.75, Math.min(0.42, pitch));
+  }, {passive:true});
+
+  // Use physical key codes instead of event.key: this works with Russian,
+  // Ukrainian and other keyboard layouts (where W/A/S/D produce other letters).
+  const movementCodes = new Set([
+    'KeyW', 'KeyA', 'KeyS', 'KeyD',
+    'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'
+  ]);
+
+  window.addEventListener('keydown', event => {
+    const code = event.code;
+    if (movementCodes.has(code) || code === 'Space') event.preventDefault();
+    if (frozen || ended) return;
+    keys[code] = true;
+    if (!started && ['KeyW', 'KeyA', 'KeyS', 'KeyD', 'ArrowUp', 'ArrowDown'].includes(code)) begin();
+  });
+
+  window.addEventListener('keyup', event => {
+    keys[event.code] = false;
+  });
+
+  window.addEventListener('blur', () => {
+    for (const key in keys) keys[key] = false;
+  });
+
+  function setCreature() {
+    const fwd = {x:Math.sin(yaw), z:-Math.cos(yaw)};
+    const right = {x:Math.cos(yaw), z:Math.sin(yaw)};
+    const side = Math.random() < 0.5 ? -1 : 1;
+
+    // It appears just off to one side, not directly in front of the player.
+    creature = {
+      position: {
+        x: camera.x + right.x * side * 3.35 + fwd.x * 0.35,
+        y: camera.y + 0.05,
+        z: camera.z + right.z * side * 3.35 + fwd.z * 0.35
+      },
+      forward: {x:0, y:0, z:-1},
+      right: {x:1, y:0, z:0}
+    };
+  }
+
+  function updateCreature(dt) {
+    if (!creature) return;
+
+    // The shape actively homes in on the player's current position.
+    const dx = camera.x - creature.position.x;
+    const dz = camera.z - creature.position.z;
+    const distance = Math.hypot(dx, dz);
+    if (distance > CREATURE_STOP_DISTANCE) {
+      const step = Math.min(distance - CREATURE_STOP_DISTANCE, CREATURE_SPEED * dt);
+      creature.position.x += (dx / distance) * step;
+      creature.position.z += (dz / distance) * step;
+    }
+
+    // Keep its flat front facing the player as it rushes in.
+    const toPlayerX = camera.x - creature.position.x;
+    const toPlayerZ = camera.z - creature.position.z;
+    const length = Math.max(0.0001, Math.hypot(toPlayerX, toPlayerZ));
+    const fx = toPlayerX / length;
+    const fz = toPlayerZ / length;
+    creature.forward = {x:fx, y:0, z:fz};
+    creature.right = {x:-fz, y:0, z:fx};
+    creature.position.y = camera.y + 0.05;
+  }
+
+  function creatureIsInView() {
+    if (!creature) return false;
+    const dx = creature.position.x - camera.x;
+    const dz = creature.position.z - camera.z;
+    const distance = Math.hypot(dx, dz);
+    if (distance > FREEZE_VIEW_DISTANCE || distance < 0.01) return false;
+
+    const forwardX = Math.sin(yaw);
+    const forwardZ = -Math.cos(yaw);
+    const facingDot = (dx * forwardX + dz * forwardZ) / distance;
+    // The creature must be close and genuinely inside the camera view.
+    return facingDot > 0.70;
+  }
+
+  function drawScene(elapsed, bob, contrast, creatureProgress) {
+    gl.useProgram(program);
+    gl.uniform2f(uniforms.u_resolution, width, height);
+    gl.uniform1f(uniforms.u_time, elapsed);
+    gl.uniform3f(uniforms.u_camera, camera.x, camera.y + bob, camera.z);
+    gl.uniform1f(uniforms.u_yaw, yaw);
+    gl.uniform1f(uniforms.u_pitch, pitch);
+    gl.uniform1f(uniforms.u_bob, bob);
+    gl.uniform1f(uniforms.u_fogDensity, FOG_DENSITY);
+    gl.uniform1f(uniforms.u_creatureProgress, creatureProgress);
+    gl.uniform1f(uniforms.u_contrast, contrast);
+    if (creature) {
+      gl.uniform3f(uniforms.u_creaturePosition, creature.position.x, creature.position.y, creature.position.z);
+      gl.uniform3f(uniforms.u_creatureForward, creature.forward.x, creature.forward.y, creature.forward.z);
+      gl.uniform3f(uniforms.u_creatureRight, creature.right.x, creature.right.y, creature.right.z);
+    } else {
+      gl.uniform3f(uniforms.u_creaturePosition, 0, -1000, 0);
+      gl.uniform3f(uniforms.u_creatureForward, 0, 0, -1);
+      gl.uniform3f(uniforms.u_creatureRight, 1, 0, 0);
+    }
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  function freezeFrame(now) {
+    if (ended) return;
+    const progress = Math.max(0, Math.min(1, (now - freezeStart) / FREEZE_HOLD_MS));
+    // A sharp contrast surge during the ringing. The creature is drawn after
+    // this shader adjustment and therefore remains pure black.
+    const contrast = 1.0 + 2.7 * Math.pow(progress, 1.65);
+    drawScene(freezeElapsed, frozenBob, contrast, frozenCreatureProgress);
+    if (progress < 1) requestAnimationFrame(freezeFrame);
+  }
+
+  function freezeAndRing(elapsed, bob, creatureProgress) {
+    if (frozen || ended) return;
+    frozen = true;
+    freezeStart = performance.now();
+    freezeElapsed = elapsed;
+    frozenBob = bob;
+    frozenCreatureProgress = creatureProgress;
+
+    // Stop the low rumble and static immediately; leave only the sharp tone.
+    if (audio) {
+      try {
+        const t = audio.ctx.currentTime;
+        audio.lowMix.gain.cancelScheduledValues(t);
+        audio.noiseGain.gain.cancelScheduledValues(t);
+        audio.buzzGain.gain.cancelScheduledValues(t);
+        audio.lowMix.gain.setValueAtTime(0, t);
+        audio.noiseGain.gain.setValueAtTime(0, t);
+        audio.buzzGain.gain.setValueAtTime(0, t);
+        audio.alarmGain.gain.cancelScheduledValues(t);
+        audio.alarmGain.gain.setValueAtTime(0.042, t);
+      } catch (_) {}
+    }
+
+    // Keep the world frozen while contrast rises, then cut to black.
+    requestAnimationFrame(freezeFrame);
+    window.setTimeout(finish, FREEZE_HOLD_MS);
+  }
+
+  function finish() {
+    if (ended) return;
+    ended = true;
+    frozen = true;
+    stopAudioAbruptly();
+    gl.clearColor(0,0,0,1);
+    gl.clear(gl.COLOR_BUFFER_BIT);
+    if (document.pointerLockElement) {
+      try { document.exitPointerLock(); } catch (_) {}
+    }
+  }
+
+  function frame(now) {
+    if (!started || frozen || ended) return;
+    const elapsed = (now - startTime) / 1000;
+    const dt = Math.min(0.04, Math.max(0, (now - lastFrame) / 1000));
+    lastFrame = now;
+
+    if (elapsed >= TOTAL_TIME) {
+      finish();
+      return;
+    }
+
+    const forwardX = Math.sin(yaw);
+    const forwardZ = -Math.cos(yaw);
+    const rightX = Math.cos(yaw);
+    const rightZ = Math.sin(yaw);
+
+    // Deliberately slow movement: the player can explore and turn, but cannot outrun it.
+    let moveForward = 0;
+    let moveSide = 0;
+    if (keys['KeyW'] || keys['ArrowUp']) moveForward += 1;
+    if (keys['KeyS'] || keys['ArrowDown']) moveForward -= 1;
+    if (keys['KeyA'] || keys['ArrowLeft']) moveSide -= 1;
+    if (keys['KeyD'] || keys['ArrowRight']) moveSide += 1;
+
+    const inputLength = Math.hypot(moveForward, moveSide);
+    if (inputLength > 1) {
+      moveForward /= inputLength;
+      moveSide /= inputLength;
+    }
+
+    camera.x += (forwardX * moveForward + rightX * moveSide) * MOVE_SPEED * dt;
+    camera.z += (forwardZ * moveForward + rightZ * moveSide) * MOVE_SPEED * dt;
+    const moving = inputLength > 0.05;
+    if (moving) bobPhase += dt * 7.0;
+    const bob = moving ? Math.sin(bobPhase) * 0.022 : 0;
+
+    if (elapsed >= CREATURE_TIME && !creature) setCreature();
+    if (creature) updateCreature(dt);
+    const creatureProgress = elapsed < CREATURE_TIME ? 0 : Math.min(1, (elapsed - CREATURE_TIME) / 0.12);
+
+    updateAudio(elapsed);
+
+    drawScene(elapsed, bob, 1.0, creatureProgress);
+
+    // The moment the player sees the close silhouette, the whole scene locks.
+    if (creatureIsInView()) {
+      freezeAndRing(elapsed, bob, creatureProgress);
+      return;
+    }
+
+    requestAnimationFrame(frame);
+  }
+
+  // Keep the scene completely silent and still until the first interaction.
+  gl.clearColor(0,0,0,1);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+})();
+</script>
+</body>
+</html>
